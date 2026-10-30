@@ -76,3 +76,13 @@ The `'trend'` branch of `identifyFeatures` (the one LLM-driven feature-selection
 - **Identifier corruption.** Even when it tried, it truncated and transposed the ~36-character `postingNo` UUIDs (and emitted an empty one), spending most of its reasoning budget re-verifying them against the CSV and still getting them wrong.
 
 The fix applies the same integer row-ID frame: the trend CSV now leads with a `1..N` `id` column and drops `jobId`/`postingNo`; the schema returns `{ feature, ids: number[] }`; the runner maps ids back to canonical `{ jobId, postingNo }` with range-validation and dedup. The model never reproduces an opaque identifier. Trend candidates feed the listings ranking call downstream, which re-selects anyway, so the branch only needs to emit a clean candidate set. Floor-check + retry is not duplicated here — the downstream ranker already enforces it.
+
+## Addendum: listings call moved to structured output
+
+The listings call originally asked for one integer id per line, backed by a list of output prohibitions ("no titles, no URLs, no prose, no preamble, …") repeated in the user prompt, and a tolerant regex that pulled a leading integer off each line. That stack existed to force a machine-readable shape out of free text, and it had a gap: a preamble line starting with a digit ("8 roles chosen:") parsed as id 8.
+
+The call now returns `{ ids: number[] }` through `Output.object`, the same mechanism the trend addendum above uses, already in production on Gemma 4 26B for the trend call. The format instruction and prohibition list are gone from both prompts; the system prompt ends at "Pick 6-10 roles and return their ids, best first." Everything downstream of the ids is unchanged: range validation, dedup, floor check + retry, best-of-N.
+
+Failure handling maps onto the existing floor check. A response that fails the schema (`NoObjectGeneratedError`) or is truncated before any output (`NoOutputGeneratedError`) counts as a zero-id attempt and triggers the re-roll. Network, auth, and rate-limit errors propagate, so the workflow step's own retry handles them as before.
+
+The line format is what this ADR validated across all four candidate models; at the time of this change the schema path had been exercised only on Gemma 4 26B, via the trend call. If the gateway model moves to one without reliable JSON-mode support, the line format is the fallback.
