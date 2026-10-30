@@ -1,4 +1,5 @@
-import { generateText } from 'ai'
+import { generateText, NoObjectGeneratedError, NoOutputGeneratedError, Output } from 'ai'
+import { z } from 'zod'
 import { model } from '../../shared'
 import { disciplineOf, OTHER_ROLES_HEADING, stripHtml } from './identify-features/role-tags'
 
@@ -6,7 +7,11 @@ import { disciplineOf, OTHER_ROLES_HEADING, stripHtml } from './identify-feature
 // Rationale, alternatives, and consequences: docs/adr/0003-two-call-generate-content.md.
 
 const LISTINGS_SYSTEM =
-  'You select roles from a list of Singapore Public Service IT job openings for inclusion in a LinkedIn careers post about a specific topic. Each candidate role has a numeric id. Optimise for: title legibility (a LinkedIn scroller should recognise the role at a glance), agency diversity (cap ~3 per agency), seniority spread (mix junior, mid, senior), and dedup of near-identical titles within the same agency. Pick 6-10 roles. Output exactly one numeric id per line — just the integer, nothing else. No titles, no URLs, no prose, no preamble, no closing remarks, no markdown, no headers.'
+  'You select roles from a list of Singapore Public Service IT job openings for inclusion in a LinkedIn careers post about a specific topic. Each candidate role has a numeric id. Optimise for: title legibility (a LinkedIn scroller should recognise the role at a glance), agency diversity (cap ~3 per agency), seniority spread (mix junior, mid, senior), and dedup of near-identical titles within the same agency. Pick 6-10 roles and return their ids, best first.'
+
+const RANKING_SCHEMA = z.object({
+  ids: z.array(z.number()).describe('Integer ids from the "id" column, best first (6-10 entries)'),
+})
 
 const INTRO_SYSTEM =
   `You write LinkedIn post hooks for tech and engineering roles in the Singapore Public Service.
@@ -87,17 +92,12 @@ export async function generateContent(feature: string, jobs: Record<string, stri
 Candidate roles (CSV; the leading "id" column is the integer you will return):
 ${listingsCsv}
 
-Select and order the 6-10 best roles for a LinkedIn post about "${feature}". Output exactly one numeric id per line, no other text.`
+Select and order the 6-10 best roles for a LinkedIn post about "${feature}".`
 
-  const parseRanking = (text: string) => {
+  const toRows = (ids: number[]) => {
     const seen = new Set<number>()
     const out: { id: number, row: Record<string, string> }[] = []
-    for (const rawLine of text.split('\n')) {
-      const line = rawLine.trim()
-      if (!line) continue
-      const m = line.match(/^[\s\-*[\]]*(\d{1,4})\b/)
-      if (!m) continue
-      const id = parseInt(m[1], 10)
+    for (const id of ids) {
       if (!idToRow.has(id) || seen.has(id)) continue
       seen.add(id)
       out.push({ id, row: idToRow.get(id)! })
@@ -106,23 +106,32 @@ Select and order the 6-10 best roles for a LinkedIn post about "${feature}". Out
   }
 
   let ranked: { id: number, row: Record<string, string> }[] = []
-  let lastRawText = ''
+  let lastResult = ''
   for (let attempt = 1; attempt <= RANKING_MAX_ATTEMPTS; attempt++) {
-    const rankRes = await generateText({
-      model,
-      maxOutputTokens: 8192,
-      temperature: 0.7,
-      system: LISTINGS_SYSTEM,
-      prompt: rankingPrompt,
-    })
-    lastRawText = rankRes.text
-    const parsed = parseRanking(rankRes.text)
-    if (parsed.length > ranked.length) ranked = parsed
+    try {
+      const { output } = await generateText({
+        model,
+        maxOutputTokens: 8192,
+        temperature: 0.7,
+        system: LISTINGS_SYSTEM,
+        prompt: rankingPrompt,
+        output: Output.object({ schema: RANKING_SCHEMA }),
+      })
+      lastResult = JSON.stringify(output.ids)
+      const parsed = toRows(output.ids)
+      if (parsed.length > ranked.length) ranked = parsed
+    } catch (err) {
+      // A response that fails the schema (NoObjectGenerated) or gets truncated
+      // before any output (NoOutputGenerated) counts as a zero-id attempt.
+      // Anything else — network, auth, rate limit — propagates as before.
+      if (!NoObjectGeneratedError.isInstance(err) && !NoOutputGeneratedError.isInstance(err)) throw err
+      lastResult = err.message
+    }
     if (ranked.length >= RANKING_FLOOR) break
   }
 
   if (ranked.length === 0) {
-    throw new Error(`generateContent: no valid listing IDs parsed across ${RANKING_MAX_ATTEMPTS} attempts (last raw text: ${lastRawText.slice(0, 200)})`)
+    throw new Error(`generateContent: no valid listing IDs across ${RANKING_MAX_ATTEMPTS} attempts (last result: ${lastResult.slice(0, 200)})`)
   }
 
   // All three feature types call the intro writer with enriched substrate — the
